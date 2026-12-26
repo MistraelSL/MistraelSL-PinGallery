@@ -1,0 +1,44 @@
+/* Кнопка доступна докам SillyTavern. Стили окна живут внутри Shadow DOM. */
+@layer mistrael-pin-launcher {
+    #msl-pins-fab.msl-fab {
+        all: initial !important;
+        box-sizing: border-box !important;
+        position: fixed !important;
+        z-index: 2900 !important;
+        width: 52px !important;
+        height: 52px !important;
+        display: grid !important;
+        place-items: center !important;
+        border-radius: 50% !important;
+        background: #2b2d31 !important;
+        color: #e8e8e8 !important;
+        border: 1px solid rgba(255,255,255,.22) !important;
+        box-shadow: 0 6px 18px rgba(0,0,0,.4) !important;
+        cursor: grab !important;
+        touch-action: none !important;
+        user-select: none !important;
+        transition: transform .15s, box-shadow .15s !important;
+    }
+    #msl-pins-fab.msl-fab[hidden] { display: none !important; }
+    #msl-pins-fab.msl-fab:hover { transform: scale(1.06) !important; box-shadow: 0 8px 22px rgba(0,0,0,.5) !important; }
+    #msl-pins-fab.msl-fab.is-dragging { cursor: grabbing !important; transform: scale(1.1) !important; opacity: .92 !important; }
+    #msl-pins-fab.msl-fab:focus-visible { outline: 2px solid #58c3b3 !important; outline-offset: 3px !important; }
+    #msl-pins-fab::before, #msl-pins-fab::after, #msl-pins-fab span::before, #msl-pins-fab span::after { content: none !important; }
+    #msl-pins-fab .msl-ico, #msl-pins-fab svg {
+        all: unset !important;
+        display: block !important;
+        width: 26px !important;
+        height: 26px !important;
+        fill: none !important;
+        stroke: currentColor !important;
+        stroke-width: 2 !important;
+        stroke-linecap: round !important;
+        stroke-linejoin: round !important;
+    }
+    #msl-pins-fab svg * { fill: none !important; stroke: currentColor !important; }
+    @media (prefers-reduced-motion: reduce) {
+        #msl-pins-fab.msl-fab { transition: none !important; }
+    }
+}
+
+#msl_pins_settings .msl-st-author { padding: 7px 4px 2px; opacity: .72; font-size: 12px; }

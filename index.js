@@ -14,22 +14,34 @@
 import {
     SORTS, formatBytes, formatDate, formatDateTime, formatCount, timestampFromName,
     imageKeyFromSrc, parseImageInstruction, filterEntries, sortEntries, paginate, effectiveColumns,
-    buildEntries, findEntryForCharacter, masonryLayout, clampSettingsWidth, normalizeTrashEntries, filterTrashedFiles,
+    buildEntries, findEntryForCharacter, masonryLayout, clampSettingsWidth, normalizeTrashEntries,
 } from './src/utils.js';
 import { AUTHOR, AUTHOR_SIGNATURE, authorshipIsIntact } from './src/authorship.js';
-import { STORES, dbPutMany, dbAll } from './src/db.js';
-import { bindThumb, setMetaListener, dropThumb, pruneThumbs, getFileMeta, invalidateFileCache } from './src/thumbs.js';
+import { STORES, dbGet, dbPut, dbDelete, useCacheScope } from './src/db.js';
+import { generatedMedia, labels, validPart } from './src/generation.js';
+import { bindThumb, stopThumbs, releaseThumbs, setMetaListener, dropThumb, pruneThumbs, getFileMeta, invalidateFileCache } from './src/thumbs.js';
 
 const NS = 'msl-pins';
 const SETTINGS_KEY = 'mistraelslPinGallery';
 const LS_FAB = `${NS}:fab`;
-const LS_STAT = `${NS}:stat:v1`;
+let LS_STAT;
+function configureCache() {
+    const s = settings();
+    if (typeof s.cacheId !== 'string' || !/^[a-f0-9]{32}$/.test(s.cacheId)) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        s.cacheId = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        saveSettings();
+    }
+    useCacheScope(s.cacheId);
+    LS_STAT = NS + ':stat:' + s.cacheId;
+}
 const STALE_MS = 60_000;
 const PIN_CHUNK = 48;
-const PANEL_SIZES = Object.freeze(['compact', 'standard', 'large', 'full']);
+const PANEL_SIZES = Object.freeze([70, 75, 80, 85, 90, 95, 98, 99, 100]);
+const LEGACY_PANEL_SIZES = Object.freeze({ compact: 70, standard: 90, large: 98, full: 100 });
 const VIEWER_SIZES = Object.freeze(['small', 'medium', 'large']);
 const VIEWER_PRESET_SCALE = Object.freeze({ small: 40, medium: 60, large: 88 });
-const PIN_SORTS = Object.freeze(SORTS.filter((x) => x.id !== 'count'));
+const PIN_SORTS = Object.freeze(SORTS.filter(x => !['many','few'].includes(x.id)));
 
 const THEMES = Object.freeze([
     { id: 'graphite', name: 'Графит', sw: ['#3b3d42', '#a9aeb5'] },
@@ -67,7 +79,7 @@ const DEFAULTS = Object.freeze({
     showSize: true,
     fab: true,
     sort: 'new',
-    panelSize: 'standard',
+    panelSize: 90,
     viewerSize: 'medium',
     viewerScale: 60,
     autoOpen: true,
@@ -119,7 +131,7 @@ function h(tag, props, ...kids) {
             if (v == null || v === false) continue;
             if (k === 'class') el.className = v;
             else if (k === 'dataset') Object.assign(el.dataset, v);
-            else if (k === 'html') el.innerHTML = v;
+
             else if (k.startsWith('on')) el.addEventListener(k.slice(2).toLowerCase(), v);
             else el.setAttribute(k, v === true ? '' : v);
         }
@@ -161,13 +173,16 @@ function settings() {
     const store = ctx().extensionSettings;
     let s = store[SETTINGS_KEY];
     if (!s || typeof s !== 'object') s = store[SETTINGS_KEY] = {};
-    for (const [k, v] of Object.entries(DEFAULTS)) if (!(k in s)) s[k] = v;
+    for (const [k, v] of Object.entries(DEFAULTS)) if (!(k in s)) s[k] = Array.isArray(v) ? [] : v;
     s.cols = clampInt(s.cols, 3, 6, DEFAULTS.cols);
     s.rows = clampInt(s.rows, 2, 4, DEFAULTS.rows);
     s.radius = clampInt(s.radius, 0, 28, DEFAULTS.radius);
     if (!THEMES.some((t) => t.id === s.theme)) s.theme = DEFAULTS.theme;
     if (!SORTS.some((x) => x.id === s.sort)) s.sort = DEFAULTS.sort;
     if (!['collage', 'pair', 'single'].includes(s.cover)) s.cover = DEFAULTS.cover;
+    if (typeof s.panelSize === 'string') {
+        s.panelSize = Object.hasOwn(LEGACY_PANEL_SIZES, s.panelSize) ? LEGACY_PANEL_SIZES[s.panelSize] : Number(s.panelSize);
+    }
     if (!PANEL_SIZES.includes(s.panelSize)) s.panelSize = DEFAULTS.panelSize;
     if (![...VIEWER_SIZES, 'custom'].includes(s.viewerSize)) s.viewerSize = DEFAULTS.viewerSize;
     s.viewerScale = clampInt(s.viewerScale, 30, 100, DEFAULTS.viewerScale);
@@ -180,7 +195,15 @@ function settings() {
 }
 const saveSettings = () => ctx().saveSettingsDebounced?.();
 
-const isFavorite = (folder, file) => settings().favorites.includes(keyOf(folder, file));
+let favoriteList, favoriteSet;
+function isFavorite(folder, file) {
+    const list = settings().favorites;
+    if (favoriteList !== list || favoriteSet.size !== list.length) {
+        favoriteList = list;
+        favoriteSet = new Set(list);
+    }
+    return favoriteSet.has(keyOf(folder, file));
+}
 
 function toggleFavorite(folder, file) {
     const key = keyOf(folder, file);
@@ -241,8 +264,12 @@ const UI = {};
 const stat = new Map(); // "папка/файл" -> { size, mtime }
 const Q = { items: [], seen: new Set(), active: false };
 let persistTimer = 0;
+let statsLoaded = false;
+const STAT_LIMIT = 4096;
 
 function loadStatCache() {
+    if (statsLoaded) return;
+    statsLoaded = true;
     try {
         const raw = JSON.parse(localStorage.getItem(LS_STAT) || '{}');
         for (const [p, v] of Object.entries(raw)) {
@@ -261,7 +288,12 @@ function persistStats() {
     persistTimer = setTimeout(() => {
         try {
             const out = {};
-            for (const [p, v] of stat) if (v.size != null) out[p] = [v.size, v.mtime, v.width, v.height];
+            // Bound synchronous serialization even after an explicit full size scan.
+            let skip = Math.max(0, stat.size - STAT_LIMIT);
+            for (const [p, v] of stat) {
+                if (skip-- > 0) continue;
+                if (v.size != null) out[p] = [v.size, v.mtime, v.width, v.height];
+            }
             localStorage.setItem(LS_STAT, JSON.stringify(out));
         } catch { /* переполнение хранилища — не страшно */ }
     }, 1500);
@@ -286,22 +318,32 @@ function drainStatQueue() {
     Q.seen.clear();
 }
 
-function enqueueStat(entry, file, front = false) {
+const byWeight = mode => mode === 'heavy' || mode === 'light';
+
+function requestSizes(entries) {
+    for (const entry of entries) {
+        for (const file of visibleFiles(entry)) enqueueStat(entry, file);
+    }
+    runStatQueue();
+}
+
+function enqueueStat(entry, file) {
     const key = keyOf(entry.folder, file);
     const cached = stat.get(key);
-    if ((cached && (cached.size != null || cached.mtime != null)) || Q.seen.has(key)) return;
+    if (cached?.size != null || Q.seen.has(key)) return;
     Q.seen.add(key);
     const item = { entry, file, key };
-    if (front) Q.items.unshift(item); else Q.items.push(item);
+    Q.items.push(item);
 }
 
 async function runStatQueue() {
-    if (Q.active) return;
+    if (Q.active || !Q.items.length || !S.open) return;
     Q.active = true;
     const worker = async () => {
         while (Q.items.length && S.open) {
-            const it = Q.items.shift();
+            const it = Q.items.pop();
             const res = await headStat(it.entry.folder, it.file);
+            if (!S.open || !Q.seen.has(it.key)) continue;
             stat.set(it.key, { ...stat.get(it.key), ...res });
             Q.seen.delete(it.key);
             S.touched.add(it.entry.key);
@@ -309,7 +351,7 @@ async function runStatQueue() {
         }
     };
     try {
-        await Promise.all([worker(), worker(), worker(), worker()]);
+        await Promise.all([worker(), worker()]);
     } finally {
         Q.active = false;
         persistStats();
@@ -323,21 +365,32 @@ function normalizedTrash() {
     return normalizeTrashEntries(settings().trash);
 }
 
-function trashSet() { return new Set(normalizedTrash().map((x) => x.path)); }
-function isTrashed(folder, file) { return trashSet().has(keyOf(folder, file)); }
+let trashList, trashPaths;
+function trashSet() {
+    const list = settings().trash;
+    if (trashList !== list || trashPaths.size !== list.length) {
+        trashList = list;
+        trashPaths = new Set(normalizeTrashEntries(list).map(row => row.path));
+    }
+    return trashPaths;
+}
 function visibleFiles(entry) {
-    return filterTrashedFiles(entry.folder, entry.files, normalizedTrash());
+    const hidden = trashSet();
+    return hidden.size ? entry.files.filter(file => !hidden.has(keyOf(entry.folder,file))) : entry.files.slice();
 }
 
 function trashRecords() {
     const source = S.allEntries.length ? S.allEntries : S.entries;
     const byFolder = new Map(source.map((entry) => [entry.folder, entry]));
+    const files = new Map();
     return normalizedTrash().map((row) => {
         const cut = row.path.indexOf('/');
         const folder = row.path.slice(0, cut);
         const file = row.path.slice(cut + 1);
         const entry = byFolder.get(folder);
-        if (!entry?.files.includes(file)) return null;
+        if (!entry) return null;
+        if (!files.has(entry)) files.set(entry, new Set(entry.files));
+        if (!files.get(entry).has(file)) return null;
         return { ...row, key: row.path, folder, file, entry };
     }).filter(Boolean).sort((a, b) => b.date - a.date || a.file.localeCompare(b.file, 'ru', { numeric: true }));
 }
@@ -423,16 +476,19 @@ function cleanupTrash() {
 function recompute(e) {
     let sum = 0;
     let known = 0;
-    const files = visibleFiles(e);
-    for (const f of files) {
+    const hidden = trashSet();
+    let newest, total = 0;
+    for (const f of e.files) {
+        if (hidden.has(keyOf(e.folder,f))) continue;
+        newest ??= f;
+        total++;
         const st = stat.get(keyOf(e.folder, f));
         if (st && st.size != null) { sum += st.size; known++; }
     }
-    e.count = files.length;
+    e.count = total;
     e.size = sum;
     e.known = known;
-    e.sizeComplete = known === files.length;
-    const newest = files[0];
+    e.sizeComplete = known === total;
     const st = newest ? stat.get(keyOf(e.folder, newest)) : null;
     e.lastTs = e.count ? (st?.mtime || timestampFromName(newest) || null) : null;
 }
@@ -459,6 +515,7 @@ function onStatsIdle() {
     for (const e of S.entries) recompute(e);
     updateSummary();
     if (S.view === 'grid' && S.shownOrder !== currentOrderKey()) renderGrid();
+    if (S.view === 'pin' && byWeight(settings().pinSort) && !S.lb) renderPin(false);
 }
 
 /* ============================================================
@@ -467,7 +524,7 @@ function onStatsIdle() {
 const reqHeaders = () => ctx().getRequestHeaders?.() ?? { 'Content-Type': 'application/json' };
 
 async function api(url, body, signal) {
-    const r = await fetch(url, { method: 'POST', headers: reqHeaders(), body: JSON.stringify(body), signal });
+    const r = await fetch(url, { method: 'POST', mode: 'same-origin', redirect: 'error', headers: reqHeaders(), body: JSON.stringify(body), signal });
     if (!r.ok) {
         const err = new Error(`HTTP ${r.status} ${url}`);
         err.status = r.status;
@@ -488,45 +545,118 @@ function addInstructionImages(images, target) {
         const key = imageKeyFromSrc(img.getAttribute('src'), document.baseURI, location.origin);
         if (!key) continue;
         const data = parseImageInstruction(img.getAttribute('data-iig-instruction'));
-        if (data) target.set(key, data);
+        mergeInstruction(target, key, data);
+        mergeInstruction(target, key, labels({model:img.getAttribute('data-iig-model'),provider:img.getAttribute('data-iig-provider')}));
     }
 }
 
 function addMessageInstructions(message, target) {
-    const template = document.createElement('template');
+    for (const item of generatedMedia(message)) {
+        const key = imageKeyFromSrc(item.url, document.baseURI, location.origin);
+        const prompt = item.source === 'generated' && typeof item.title === 'string' ? item.title.slice(0, 16384) : '';
+        mergeInstruction(target, key, { prompt, ...labels(item) });
+    }
     const texts = [message?.mes, message?.extra?.display_text];
     for (const text of new Set(texts.filter((x) => typeof x === 'string'))) {
-        if (!text.includes('data-iig-instruction')) continue;
+        if (!text.includes('data-iig-') || text.length > 2000000) continue;
+        const template = document.createElement('template');
         // template не подключается к документу: ни скрипты, ни загрузка картинок не выполняются.
         template.innerHTML = text;
-        addInstructionImages(template.content.querySelectorAll('img[data-iig-instruction]'), target);
+        addInstructionImages(template.content.querySelectorAll('img[data-iig-instruction], img[data-iig-model], img[data-iig-provider]'), target);
     }
 }
 
 /* ---------- промты из всех чатов персонажа (читаем чаты на своём сервере таверны) ---------- */
-S.promptStore = new Map();   // что нашли раньше (хранится в IndexedDB)
+S.promptStore = new Map();   // найденные промты только до закрытия панели
 S.promptSearched = new Set(); // для каких персонажей уже искали в этом сеансе
 S.promptSearchResults = new Map(); // entry.key -> { checked, failed, listFailed }
 S.promptSearch = { running: false, done: 0, total: 0, key: '', controller: null, token: null };
 
-const promptFor = (key) => S.promptIndex.get(key) || S.promptStore.get(key) || null;
+// Only per-image names go into IndexedDB. Prompt text stays in memory.
+const generationCache = new Map();
+const promptFor = key => ({
+    ...generationCache.get(key), ...S.promptStore.get(key), ...S.promptIndex.get(key),
+});
 
-async function loadPromptStore() {
-    try {
-        for (const [k, v] of await dbAll(STORES.prompts)) if (v && typeof v === 'object') S.promptStore.set(k, v);
-    } catch { /* без памяти тоже работает */ }
-    finally { updateLightboxInfo(); }
+function mergeInstruction(target, key, data) {
+    if (!key || !data) return;
+    const merged = { ...target.get(key) };
+    for (const field of ['model', 'provider', 'prompt', 'style', 'aspectRatio', 'imageSize']) {
+        if (typeof data[field] === 'string' && data[field]) merged[field] = data[field];
+    }
+    if (Object.keys(merged).length) target.set(key, merged);
 }
 
 function rememberPrompts(map) {
-    const fresh = [];
-    for (const [k, v] of map) {
-        const old = S.promptStore.get(k);
-        if (old && old.prompt === v.prompt && old.style === v.style) continue;
-        S.promptStore.set(k, v);
-        fresh.push([k, v]);
+    for (const [key, data] of map) mergeInstruction(S.promptStore, key, data);
+}
+
+async function loadGeneration(key) {
+    if (generationCache.has(key)) return;
+    const record = await dbGet(STORES.meta, key);
+    if (generationCache.has(key)) return;
+    generationCache.set(key, { ...labels(record), observed:record?.observed === true });
+    if (S.lb && keyOf(S.lb.entry.folder, S.lb.files[S.lb.index]) === key) updateLightboxInfo();
+}
+
+// Native SillyTavern sends a newly generated standalone attachment with origin "extension".
+// Never apply today's selector values to historical pictures or to text model fields.
+function captureGeneration(index, origin) {
+    if (origin !== 'extension' || !Number.isInteger(index)) return;
+    const message = ctx().chat?.[index];
+    const media = generatedMedia(message);
+    if (media.length !== 1) return;
+    const item = media[0];
+    const key = imageKeyFromSrc(item.url, document.baseURI, location.origin);
+    if (!key) return;
+    let record = labels(item);
+    if (!record.model && !record.provider && item.source === 'generated' && Number.isInteger(item.generation_type)) {
+        const source = document.querySelector('select#sd_source');
+        const model = document.querySelector('select#sd_model');
+        record = { ...labels({ model:model?.value, provider:source?.value }), observed:true };
     }
-    if (fresh.length) dbPutMany(STORES.prompts, fresh);
+    if (!record.model && !record.provider) return;
+    saveGeneration(key, record);
+}
+
+function saveGeneration(key, record) {
+    generationCache.set(key, record);
+    dbPut(STORES.meta, key, record);
+    S.dirty = true;
+    updateLightboxInfo();
+}
+
+// Inline Image Generation replaces its loading node with one specific local image.
+// Associate the selection with that node, not with the last open chat or a global timestamp.
+function watchInlineGenerations() {
+    const chat = document.getElementById('chat');
+    if (!chat) return;
+    const pending = new WeakMap();
+    const sourceNames = new Map([
+        ['openai', 'OpenAI-совместимый API'], ['gemini', 'Gemini-совместимый API'], ['naistera', 'Naistera'],
+    ]);
+    const observer = new MutationObserver(changes => {
+        for (const change of changes) {
+            if (change.addedNodes.length !== 1) continue;
+            const node = change.addedNodes[0];
+            if (node.nodeType !== 1) continue;
+            if (node.classList.contains('iig-loading-placeholder')) {
+                const type = document.querySelector('select#iig_api_type')?.value;
+                if (!sourceNames.has(type)) continue;
+                const selector = type === 'naistera' ? 'select#iig_naistera_model' : 'select#iig_model';
+                const record = labels({ model: document.querySelector(selector)?.value, provider:sourceNames.get(type) });
+                pending.set(node, { ...record, observed:true });
+            } else if (node.matches('img.iig-generated-image') && change.removedNodes.length === 1) {
+                const placeholder = change.removedNodes[0];
+                const record = pending.get(placeholder);
+                if (!record) continue;
+                pending.delete(placeholder);
+                const key = imageKeyFromSrc(node.getAttribute('src'), document.baseURI, location.origin);
+                if (key) saveGeneration(key, record);
+            }
+        }
+    });
+    observer.observe(chat, { childList:true, subtree:true });
 }
 
 function avatarsOf(entry) {
@@ -619,13 +749,13 @@ function schedulePromptIndex() {
     const ticket = ++S.promptTicket;
     clearTimeout(promptScheduleTimer);
     S.promptReady = false;
-    if (!S.open) return;
+    if (!S.open || !S.lb || UI.lbInfo.hidden) return;
     promptScheduleTimer = setTimeout(() => {
         if (ticket !== S.promptTicket || !S.open) return;
         const c = ctx();
         const chatId = currentChatId(c);
         const messages = Array.isArray(c.chat) ? c.chat.slice() : [];
-        if (S.promptChatId !== chatId) S.promptIndex = new Map();
+        if (S.promptChatId !== chatId) S.promptIndex.clear();
         const next = new Map();
         let cursor = 0;
         const chunk = () => {
@@ -674,8 +804,11 @@ function tryAutoOpenCurrent() {
     return true;
 }
 
+let scanController;
 async function scan() {
     if (S.scanning) return;
+    const controller = scanController = new AbortController();
+    const { signal } = controller;
     ensureUI();
     S.scanning = true;
     setScanning(true);
@@ -684,12 +817,13 @@ async function scan() {
     const prev = new Map(S.entries.map((e) => [e.key, e]));
     try {
         const c = ctx();
-        const folders = await (await api('/api/images/folders', {})).json();
+        const folders = await (await api('/api/images/folders', {}, signal)).json();
+        if (signal.aborted) return;
         if (!Array.isArray(folders)) throw new Error('Неожиданный ответ сервера');
 
         const base = buildEntries({
             characters: c.characters || [],
-            folders,
+            folders: folders.filter(validPart),
             folderMap: c.extensionSettings?.gallery?.folders,
         });
 
@@ -711,31 +845,34 @@ async function scan() {
 
         // Несуществующие папки не запрашиваем: сервер иначе создаёт их на диске.
         const failed = [];
-        await pool(base.filter((e) => e.exists), 4, async (e) => {
+        const pending = base.filter(e => e.exists);
+        const priority = new Set([S.current?.key, ...S.cards.keys()]);
+        pending.sort((a, b) => Number(priority.has(b.key)) - Number(priority.has(a.key)));
+        await pool(pending, 3, async (e) => {
+            if (signal.aborted) return;
             try {
                 const files = await (await api('/api/images/list', {
                     folder: e.folder, sortField: 'date', sortOrder: 'desc', type: 1,
-                })).json();
-                e.files = Array.isArray(files) ? files : [];
+                }, signal)).json();
+                if (signal.aborted) return;
+                if (!Array.isArray(files)) throw new Error('Invalid list');
+                e.files = files.filter(validPart);
             } catch (err) {
-                console.warn(`[${NS}] не удалось прочитать папку «${e.folder}»`, err);
+                if (signal.aborted) return;
                 e.files = prev.get(e.key)?.files ?? [];
                 failed.push(e.folder);
             }
             recompute(e);
-            if (S.open) {
-                if (e.files[0]) enqueueStat(e, e.files[0], true);
-                for (const f of e.files.slice(1)) enqueueStat(e, f);
-                runStatQueue();
-            }
+            if (S.open && byWeight(settings().sort)) requestSizes([e]);
             if (S.view === 'pin' && S.current?.key === e.key) {
                 renderPin();
                 updateTitleMeta();
             } else if (S.view === 'grid') {
                 refreshCard(e);
             }
-            updateSummary();
+            if (S.open) scheduleSummary();
         });
+        if (signal.aborted) return;
 
         S.entries = base.filter((e) => !(e.orphan && e.count === 0));
         S.lastScan = Date.now();
@@ -763,21 +900,31 @@ async function scan() {
         if (S.trashOpen) renderTrash();
         runStatQueue();
     } catch (err) {
-        console.error(`[${NS}]`, err);
+        if (signal.aborted) return;
         toast('error', 'Не удалось получить список картинок');
         if (S.view === 'pin') renderPin(); else renderGrid();
     } finally {
+        if (controller !== scanController) return;
+        scanController = null;
         S.scanning = false;
         setScanning(false);
+        updateSummary();
         if (S.open && S.view === 'pin' && S.current && !S.current.files.length) renderPin();
+        else if (S.open && S.view === 'pin' && byWeight(settings().pinSort) && !Q.active && !S.lb) renderPin(false);
         else if (S.open && S.view === 'grid' && !S.entries.length && !S.scanned) renderGrid();
     }
 }
 
 async function deleteOne(folder, file) {
     try {
+        if (!validPart(folder) || !validPart(file)) return 'fail';
         await api('/api/images/delete', { path: `user/images/${folder}/${file}` });
         dropThumb(folder, file);
+        const key = keyOf(folder, file);
+        S.promptStore.delete(key);
+        S.promptIndex.delete(key);
+        generationCache.delete(key);
+        dbDelete(STORES.meta, key);
         return 'ok';
     } catch (err) {
         return err.status === 404 ? 'gone' : 'fail';
@@ -786,8 +933,11 @@ async function deleteOne(folder, file) {
 
 async function purgeRecords(records) {
     const unique = new Map();
+    const available = new Map();
     for (const row of records) {
-        if (row?.entry && row.file) unique.set(row.key || keyOf(row.entry.folder, row.file), { ...row, key: row.key || keyOf(row.entry.folder, row.file) });
+        if (!row?.entry || !S.allEntries.includes(row.entry)) continue;
+        if (!available.has(row.entry)) available.set(row.entry, new Set(row.entry.files));
+        if (available.get(row.entry).has(row.file) && row.key === keyOf(row.entry.folder, row.file)) unique.set(row.key, row);
     }
     const favorites = new Set(settings().favorites);
     const candidates = [];
@@ -801,18 +951,20 @@ async function purgeRecords(records) {
     const removedKeys = [];
     const affected = new Set();
     await pool(candidates, 4, async (row) => {
+        if (isFavorite(row.entry.folder, row.file)) { protectedCount++; return; }
         const res = await deleteOne(row.entry.folder, row.file);
         if (res === 'fail') { fail++; return; }
         ok++;
-        row.entry.files = row.entry.files.filter((file) => file !== row.file);
+
         removedKeys.push(row.key);
         affected.add(row.entry);
         stat.delete(row.key);
-        S.selected.delete(row.file);
+        if (row.entry === S.current) S.selected.delete(row.file);
     });
     if (removedKeys.length) {
         const s = settings();
         const removed = new Set(removedKeys);
+        for (const entry of affected) entry.files = entry.files.filter(file => !removed.has(keyOf(entry.folder, file)));
         const favoriteCount = s.favorites.length;
         const trashCount = normalizedTrash().length;
         s.favorites = s.favorites.filter((key) => !removed.has(key));
@@ -901,6 +1053,7 @@ function applyAppearance() {
     const root = UI.root;
     root.dataset.theme = s.theme;
     root.dataset.panelSize = s.panelSize;
+    root.style.setProperty('--panel-size', `${s.panelSize}%`);
     root.classList.toggle('has-gradient', !!s.gradient);
     if (UI.lb) UI.lb.dataset.size = s.viewerSize;
     if (s.accent) {
@@ -912,7 +1065,7 @@ function applyAppearance() {
     }
     root.style.setProperty('--rows', String(s.rows));
     root.style.setProperty('--radius', `${s.radius}px`);
-    root.style.setProperty('--cols-eff', String(effectiveColumns(s.cols, window.innerWidth)));
+    root.style.setProperty('--cols-eff', String(effectiveColumns(s.cols, panelWidth())));
     root.classList.toggle('hide-name', !s.showName);
     root.classList.toggle('hide-count', !s.showCount);
     root.classList.toggle('hide-date', !s.showDate);
@@ -930,13 +1083,22 @@ function applyAppearance() {
 /* ============================================================
  * Подписи карточек и общая сводка
  * ============================================================ */
+let summaryFrame = 0;
+function scheduleSummary() {
+    if (!summaryFrame) summaryFrame = requestAnimationFrame(() => {
+        summaryFrame = 0;
+        if (S.open) updateSummary();
+    });
+}
+
 function updateSummary() {
     if (!UI.summaryText) return;
     const withImages = S.entries.filter((e) => e.count > 0);
     const totalCount = withImages.reduce((sum, e) => sum + e.count, 0);
     const totalSize = withImages.reduce((sum, e) => sum + (e.size || 0), 0);
     const complete = withImages.every((e) => e.sizeComplete);
-    const weight = complete ? formatBytes(totalSize) : totalSize > 0 ? `${formatBytes(totalSize)}…` : '…';
+    const weight = complete ? formatBytes(totalSize) : Q.active ? 'Считаю вес…' : 'Узнать вес';
+    UI.summaryStats.disabled = complete || Q.active || S.scanning;
     const latest = withImages.reduce((best, e) => (!best || (e.lastTs || 0) > (best.lastTs || 0) ? e : best), null);
     UI.summaryText.textContent = latest
         ? `Последняя генерация — ${latest.name}, ${latest.lastTs ? formatDateTime(latest.lastTs) : 'время уточняется'}`
@@ -966,9 +1128,13 @@ function updateCardMeta(e) {
 /* ============================================================
  * Сетка персонажей
  * ============================================================ */
+function panelWidth() {
+    return UI.panel?.clientWidth || window.innerWidth;
+}
+
 function perPage() {
     const s = settings();
-    return effectiveColumns(s.cols, window.innerWidth) * s.rows;
+    return effectiveColumns(s.cols, panelWidth()) * s.rows;
 }
 
 function visibleList() {
@@ -988,7 +1154,13 @@ function coverEl(e) {
         return wrap;
     }
     const cover = settings().cover;
-    const files = visibleFiles(e).slice(0, cover === 'collage' ? 3 : cover === 'pair' ? 2 : 1);
+    const limit = cover === 'collage' ? 3 : cover === 'pair' ? 2 : 1;
+    const hidden = trashSet();
+    const files = [];
+    for (const file of e.files) {
+        if (!hidden.has(keyOf(e.folder, file))) files.push(file);
+        if (files.length === limit) break;
+    }
     wrap.classList.add(`n${files.length}`);
     for (const f of files) {
         const img = h('img', { alt: '', decoding: 'async', draggable: 'false' });
@@ -1035,7 +1207,7 @@ function refreshCard(e) {
 function renderGrid() {
     if (!UI.grid) return;
     const s = settings();
-    UI.root.style.setProperty('--cols-eff', String(effectiveColumns(s.cols, window.innerWidth)));
+    UI.root.style.setProperty('--cols-eff', String(effectiveColumns(s.cols, panelWidth())));
     const list = visibleList();
     const pg = paginate(list.length, perPage(), S.page);
     S.page = pg.page;
@@ -1046,6 +1218,7 @@ function renderGrid() {
         S.cards.set(e.key, el);
         return el;
     });
+    releaseThumbs(UI.grid);
     UI.grid.replaceChildren(...cards);
     S.shownOrder = list.slice(pg.start, pg.end).map((e) => e.key).join('|');
 
@@ -1104,7 +1277,10 @@ function pinItem(e, f, index) {
     }, icon('trash', 16)),
     cap);
     img.addEventListener('load', () => {
-        if (img.naturalWidth && img.naturalHeight) item.dataset.ratio = String(img.naturalHeight / img.naturalWidth);
+        if (!img.naturalWidth || !img.naturalHeight || !item.isConnected) return;
+        const ratio = img.naturalHeight / img.naturalWidth;
+        if (Math.abs(Number(item.dataset.ratio || .75) - ratio) < .002) return;
+        item.dataset.ratio = String(ratio);
         scheduleMasonryLayout();
     });
     img.addEventListener('error', () => {
@@ -1142,12 +1318,7 @@ function layoutMasonry() {
     const columns = Math.max(1, Math.min(desired, fitting));
     const columnWidth = (width - gap * (columns - 1)) / columns;
     const heights = items.map((item) => {
-        const img = item.querySelector('img');
         let ratio = Number(item.dataset.ratio);
-        if (img?.naturalWidth && img?.naturalHeight) {
-            ratio = img.naturalHeight / img.naturalWidth;
-            item.dataset.ratio = String(ratio);
-        }
         if (!Number.isFinite(ratio) || ratio <= 0) ratio = .75;
         return Math.max(90, Math.round(columnWidth * ratio));
     });
@@ -1156,6 +1327,9 @@ function layoutMasonry() {
     UI.pinList.dataset.columns = String(columns);
     items.forEach((item, index) => {
         const position = layout.positions[index];
+        const geometry = [columnWidth,position.x,position.y,position.height].join('/');
+        if (item._geometry === geometry) return;
+        item._geometry = geometry;
         item.style.width = `${columnWidth}px`;
         item.style.height = `${position.height}px`;
         item.style.transform = `translate(${position.x}px, ${position.y}px)`;
@@ -1164,36 +1338,27 @@ function layoutMasonry() {
 
 function orderedPinFiles(entry) {
     const mode = settings().pinSort;
-    const rows = visibleFiles(entry).map((file, index) => {
-        const cached = stat.get(keyOf(entry.folder, file));
-        const time = cached?.mtime ?? timestampFromName(file) ?? 0;
-        return { file, index, time, size: cached?.size ?? null };
-    });
-    if (mode === 'name') {
-        rows.sort((a, b) => a.file.localeCompare(b.file, 'ru', { numeric: true, sensitivity: 'base' }) || a.index - b.index);
-    } else if (mode === 'size') {
-        rows.sort((a, b) => {
-            if (a.size == null && b.size == null) return a.index - b.index;
-            if (a.size == null) return 1;
-            if (b.size == null) return -1;
-            return b.size - a.size || b.time - a.time || a.index - b.index;
+    // The server already returns newest first. Keep this order for equal sizes.
+    const files = visibleFiles(entry);
+    if (mode === 'az' || mode === 'za') {
+        const collator = new Intl.Collator('ru', { numeric:true, sensitivity:'base' });
+        files.sort((a,b) => collator.compare(a,b) * (mode === 'az' ? 1 : -1));
+    } else if (byWeight(mode)) {
+        const size = file => stat.get(keyOf(entry.folder,file))?.size;
+        files.sort((a,b) => {
+            const x = size(a), y = size(b);
+            if (x == null || y == null) return Number(x == null) - Number(y == null);
+            return mode === 'heavy' ? y - x : x - y;
         });
-    } else {
-        const direction = mode === 'old' ? 1 : -1;
-        rows.sort((a, b) => {
-            if (!a.time && !b.time) return a.index - b.index;
-            if (!a.time) return 1;
-            if (!b.time) return -1;
-            return (a.time - b.time) * direction || a.index - b.index;
-        });
-    }
-    return rows.map((row) => row.file);
+    } else if (mode === 'old') files.reverse();
+    return files;
 }
 
-function renderPin() {
+function renderPin(fetchSizes = true) {
     const e = S.current;
     if (!e || !UI.pin) return;
     pinObserver?.disconnect();
+    if (fetchSizes && byWeight(settings().pinSort)) requestSizes([e]);
     S.pinFiles = orderedPinFiles(e);
     if (!S.pinFiles.length) {
         UI.pinEmpty.textContent = S.scanning
@@ -1208,6 +1373,7 @@ function renderPin() {
     }
     UI.pinEmpty.hidden = true;
     UI.pinList.hidden = false;
+    releaseThumbs(UI.pinList);
     UI.pinList.replaceChildren();
     S.pinShown = 0;
     appendPinChunk();
@@ -1222,7 +1388,6 @@ function appendPinChunk() {
     S.pinShown = next;
     UI.pinList.append(frag);
     layoutMasonry();
-    scheduleMasonryLayout();
 
     UI.pinMore.hidden = S.pinShown >= S.pinFiles.length;
     pinObserver?.disconnect();
@@ -1358,7 +1523,7 @@ function makeSortDropdown(options, initial, onChange, ariaLabel, className) {
     });
     menu.addEventListener('keydown', (ev) => {
         const items = [...menu.querySelectorAll('button')];
-        const index = items.indexOf(document.activeElement);
+        const index = items.indexOf(menu.getRootNode().activeElement);
         if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
             ev.preventDefault();
             items[(index + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
@@ -1509,8 +1674,15 @@ function toggleLightboxInfo(force) {
     const show = typeof force === 'boolean' ? force : UI.lbInfo.hidden;
     closeLightboxMenu();
     UI.lbInfo.hidden = !show;
-    if (!show) cancelPromptSearch();
+    if (show) {
+        if (!S.promptReady) schedulePromptIndex();
+    } else {
+        cancelPromptSearch();
+        ++S.promptTicket;
+        clearTimeout(promptScheduleTimer);
+    }
     UI.lb.classList.toggle('is-info-open', show);
+    syncLightboxStage();
     UI.lbInfoBtn.classList.toggle('is-on', show);
     updateLightboxInfo();
     showLightboxChrome();
@@ -1587,7 +1759,15 @@ function updateLightboxInfo() {
     const key = keyOf(entry.folder, file);
     const st = stat.get(key);
     const when = st?.mtime ?? timestampFromName(file);
+    if (UI.lbInfo.hidden) return;
+    if (!generationCache.has(key)) loadGeneration(key);
     const data = promptFor(key);
+    UI.infoModel.textContent = data.model || 'Не указана';
+    UI.infoProvider.textContent = data.provider || 'Не указан';
+    UI.infoOrigin.hidden = !data.observed;
+    UI.infoOrigin.textContent = data.provider?.includes('совместимый')
+        ? 'По выбору в генераторе. Указан тип API, фактический сервис неизвестен.'
+        : 'По выбору в генераторе при создании картинки.';
 
     UI.infoName.textContent = file;
     UI.infoDate.textContent = formatDateTime(when);
@@ -1600,9 +1780,10 @@ function updateLightboxInfo() {
     UI.infoPrompt.textContent = data?.prompt || '';
     UI.infoStyleRow.hidden = !data?.style;
     UI.infoStyle.textContent = data?.style || '';
-    UI.infoPromptEmpty.hidden = Boolean(data?.prompt);
+
     const ps = S.promptSearch;
     const searching = ps.running && ps.key === entry.key;
+    UI.infoPromptEmpty.hidden = Boolean(data?.prompt) && !searching;
     const result = S.promptSearchResults.get(entry.key);
     const partialFailure = result && (result.failed || result.listFailed);
     UI.infoPromptEmpty.textContent = searching
@@ -1612,13 +1793,10 @@ function updateLightboxInfo() {
                 ? `Промт не найден в ${result.checked} чатах. Не удалось загрузить: чатов — ${result.failed}, списков чатов — ${result.listFailed}. Нажми «Искать заново».`
                 : S.promptSearched.has(entry.key) ? 'Промт не найден в доступных чатах этого персонажа (возможно, картинка создана не из чата).'
                     : 'В текущем чате промта нет.';
-    UI.infoSearch.hidden = Boolean(data?.prompt) || searching || !canSearchPrompts(entry);
+    UI.infoSearch.hidden = Boolean(data.prompt && data.model && data.provider) || searching || !canSearchPrompts(entry);
     UI.infoSearch.lastChild.textContent = S.promptSearched.has(entry.key) ? 'Искать заново' : 'Искать во всех чатах персонажа';
     UI.infoCopy.disabled = !data?.prompt;
-    // при первом открытии панели «Об изображении» ищем сами — один раз за сеанс на персонажа
-    if (!data?.prompt && S.promptReady && !UI.lbInfo.hidden && !S.promptSearched.has(entry.key) && !ps.running && canSearchPrompts(entry)) {
-        searchPromptsInChats(entry);
-    }
+
 }
 
 async function copyCurrentPrompt() {
@@ -1647,7 +1825,7 @@ async function copyCurrentPrompt() {
 function openLightbox(index) {
     const e = S.current;
     if (!e) return;
-    const files = S.pinFiles.length === e.files.length ? [...S.pinFiles] : orderedPinFiles(e);
+    const files = S.pinFiles.slice();
     if (!files.length) return;
     S.lb = { entry: e, index: Math.min(Math.max(0, index), files.length - 1), files };
     UI.lbInfo.hidden = true;
@@ -1663,6 +1841,8 @@ function openLightbox(index) {
 
 function closeLightbox() {
     cancelPromptSearch();
+    ++S.promptTicket;
+    clearTimeout(promptScheduleTimer);
     ++lbLoadToken;
     clearTimeout(lbPreloadTimer);
     clearTimeout(S.lbUiTimer);
@@ -1677,6 +1857,8 @@ function closeLightbox() {
     UI.lbImg.onload = null;
     UI.lbImg.onerror = null;
     UI.lbImg.removeAttribute('src');
+    UI.infoPrompt.textContent = '';
+    UI.infoStyle.textContent = '';
 }
 
 function stepLightbox(dir) {
@@ -1769,9 +1951,10 @@ async function deleteFromLightbox() {
         return;
     }
     const ok = await confirmDialog('Окончательно удалить эту картинку с диска? Восстановить её будет нельзя.', 'Удалить навсегда');
-    if (!ok || !S.lb) return;
+    if (!ok || !S.lb || S.lb.entry !== entry || S.lb.files[S.lb.index] !== f) return;
+    const viewer = S.lb;
     const { ok: done } = await deleteFiles(entry, [f]);
-    if (!done) return;
+    if (!done || S.lb !== viewer) return;
     S.lb.files = orderedPinFiles(entry);
     if (!S.lb.files.length) { closeLightbox(); return; }
     S.lb.index = Math.min(index, S.lb.files.length - 1);
@@ -1783,6 +1966,7 @@ async function deleteFromLightbox() {
  * ============================================================ */
 function confirmDialog(text, okText) {
     return new Promise((resolve) => {
+        if (S.confirmDone) return resolve(false);
         const box = UI.confirm;
         box.querySelector('.msl-confirm-text').textContent = text;
         UI.confirmOk.textContent = okText || 'Да';
@@ -1831,9 +2015,14 @@ function segmented(options, current, onPick) {
         box.append(h('button', {
             type: 'button',
             class: value === current ? 'is-on' : '',
-            onclick: () => {
-                box.querySelectorAll('button').forEach((b) => b.classList.remove('is-on'));
-                box.querySelector(`[data-v="${value}"]`).classList.add('is-on');
+            'aria-pressed': String(value === current),
+            onclick: (event) => {
+                if (event.currentTarget.classList.contains('is-on')) return;
+                for (const button of box.children) {
+                    const active = button === event.currentTarget;
+                    button.classList.toggle('is-on', active);
+                    button.setAttribute('aria-pressed', String(active));
+                }
                 onPick(value);
             },
             dataset: { v: String(value) },
@@ -1896,10 +2085,10 @@ function renderSettings() {
     const radiusVal = h('span', { class: 'msl-val' }, `${s.radius} px`);
 
     UI.settingsBody.replaceChildren(
-        h('section', null,
+        h('section', { class: 'msl-panel-presets' },
             h('h4', null, 'Размер панели'),
-            segmented([['compact', 'Компакт'], ['standard', 'Средняя'], ['large', 'Большая'], ['full', 'Экран']], s.panelSize,
-                (v) => patchSettings({ panelSize: v }))),
+            segmented(PANEL_SIZES.map(n => [n, `${n}%`]), s.panelSize,
+                (v) => patchSettings({ panelSize: v }, { rerender: true }))),
         h('section', { class: 'msl-theme-section' }, themeDetails, toggleRow('Добавить градиент', 'gradient')),
         h('section', null,
             h('h4', null, 'Акцентный цвет'),
@@ -1950,7 +2139,7 @@ function renderSettings() {
             h('button', {
                 type: 'button', class: 'msl-btn',
                 onclick: () => {
-                    const keep = { sort: settings().sort, pinSort: settings().pinSort, favorites: [...settings().favorites] };
+                    const keep = { sort: settings().sort, pinSort: settings().pinSort, favorites: [...settings().favorites], trash: [...settings().trash] };
                     Object.assign(settings(), DEFAULTS, keep);
                     saveSettings();
                     applyAppearance();
@@ -1979,8 +2168,9 @@ function onKeydown(ev) {
         else closePanel();
         return;
     }
-    if (S.lb && ev.target === UI.lbScale && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Delete'].includes(ev.key)) return;
-    if (S.lb && !S.confirmDone && !/^(INPUT|TEXTAREA|SELECT)$/.test(ev.target?.tagName || '')) {
+    const target = ev.composedPath?.()[0] || ev.target;
+    if (S.lb && target === UI.lbScale && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Delete'].includes(ev.key)) return;
+    if (S.lb && !S.confirmDone && !target?.isContentEditable && !/^(INPUT|TEXTAREA|SELECT)$/.test(target?.tagName || '')) {
         if (ev.key === 'ArrowLeft') { ev.preventDefault(); stepLightbox(-1); }
         else if (ev.key === 'ArrowRight') { ev.preventDefault(); stepLightbox(1); }
         else if (ev.key === 'Delete') { ev.preventDefault(); if (ev.shiftKey) deleteFromLightbox(); else trashFromLightbox(); }
@@ -1989,8 +2179,31 @@ function onKeydown(ev) {
 
 function openPanel() {
     ensureUI();
+    if (!UI.stylesReady) {
+        UI.pendingOpen = true;
+        if (!UI.sheet) {
+            const href = new URL('./style.css?v=0.5.1', import.meta.url).href;
+            UI.sheet = h('link', {
+                rel: 'stylesheet', href,
+                onload: () => {
+                    UI.stylesReady = true;
+                    if (UI.pendingOpen) openPanel();
+                },
+                onerror: () => {
+                    UI.sheet.remove();
+                    UI.sheet = null;
+                    if (UI.pendingOpen) toast('error', 'Не загрузились стили галереи. Проверьте файл style.css и откройте галерею ещё раз.');
+                    UI.pendingOpen = false;
+                },
+            });
+            UI.shadow.prepend(UI.sheet);
+        }
+        return;
+    }
+    UI.pendingOpen = false;
     if (S.open) return;
     S.open = true;
+    loadStatCache();
     S.autoOpenPending = !!settings().autoOpen;
     UI.root.hidden = false;
     applyAppearance();
@@ -2000,7 +2213,10 @@ function openPanel() {
         S.current = null;
         applyView();
     }
-    if (!tryAutoOpenCurrent() && S.view === 'grid') renderGrid();
+    if (!tryAutoOpenCurrent()) {
+        if (S.view === 'grid') renderGrid();
+        else renderPin();
+    }
     schedulePromptIndex();
     if (!S.scanned || S.dirty || Date.now() - S.lastScan > STALE_MS) scan();
     else runStatQueue();
@@ -2008,13 +2224,26 @@ function openPanel() {
 }
 
 function closePanel() {
+    UI.pendingOpen = false;
     if (!S.open) return;
+    S.confirmDone?.(false);
     cancelPromptSearch();
     if (S.lb) closeLightbox();
     closeSortMenus();
     closeTrash();
     closeSettings();
     S.open = false;
+    scanController?.abort();
+    if (S.scanning) S.dirty = true;
+    scanController = null;
+    S.scanning = false;
+    setScanning(false);
+    pinObserver?.disconnect();
+    stopThumbs();
+    S.promptStore.clear();
+    S.promptIndex.clear();
+    S.promptSearched.clear();
+    S.promptSearchResults.clear();
     S.autoOpenPending = false;
     ++S.promptTicket;
     clearTimeout(promptScheduleTimer);
@@ -2048,6 +2277,7 @@ function ensureUI() {
 
     UI.sort = makeSortDropdown(SORTS, settings().sort, (value) => {
         patchSettings({ sort: value });
+        if (byWeight(value)) requestSizes(S.entries);
         S.page = 1;
         renderGrid();
     }, 'Сортировка персонажей', 'msl-grid-sort');
@@ -2067,7 +2297,9 @@ function ensureUI() {
         class: 'msl-summary-main', type: 'button', title: 'Открыть последнюю генерацию',
         onclick: () => { if (UI.summaryButton.dataset.key) openPin(UI.summaryButton.dataset.key); },
     }, UI.summaryText);
-    UI.summaryStats = h('div', { class: 'msl-summary-stats' }, '0 фото');
+    UI.summaryStats = h('button', { type:'button', class: 'msl-summary-stats',
+        title:'Рассчитать общий вес картинок', onclick:() => { requestSizes(S.entries); updateSummary(); },
+    }, '0 фото');
     UI.summary = h('div', { class: 'msl-summary' }, UI.summaryButton, UI.summaryStats);
 
     UI.selToggle = h('button', {
@@ -2256,6 +2488,9 @@ function ensureUI() {
     UI.infoResolution = h('b');
     UI.infoSize = h('b');
     UI.infoFolder = h('b');
+    UI.infoModel = h('b', { class:'msl-generation-model' });
+    UI.infoProvider = h('b', { class:'msl-generation-provider' });
+    UI.infoOrigin = h('p', { class:'msl-hint', hidden:true });
     UI.infoAspect = h('b');
     UI.infoRequestedSize = h('b');
     UI.infoPrompt = h('pre', { class: 'msl-prompt' });
@@ -2275,6 +2510,9 @@ function ensureUI() {
             h('button', { class: 'msl-ib', type: 'button', title: 'Закрыть информацию', onclick: () => toggleLightboxInfo(false) }, icon('close', 18))),
         h('div', { class: 'msl-detail-body' },
             UI.infoName,
+            detailRow('Модель', UI.infoModel),
+            detailRow('Провайдер', UI.infoProvider),
+            UI.infoOrigin,
             detailRow('Дата и время файла', UI.infoDate),
             detailRow('Разрешение', UI.infoResolution),
             detailRow('Вес', UI.infoSize),
@@ -2282,7 +2520,7 @@ function ensureUI() {
             detailRow('Соотношение сторон в промте', UI.infoAspect),
             detailRow('Запрошенный размер', UI.infoRequestedSize),
             UI.infoPromptRow, UI.infoStyleRow, UI.infoPromptEmpty, UI.infoSearch,
-            h('p', { class: 'msl-hint' }, 'Промт и параметры берутся из data-iig-instruction в чатах персонажа на вашем сервере таверны и запоминаются. Наружу ничего не отправляется.')));
+            h('p', { class: 'msl-hint' }, 'Если генератор не сохранил название, оно может быть неизвестно. Поиск по другим чатам запускается только кнопкой.')));
 
     UI.lbStage = h('div', { class: 'msl-lb-stage' },
         h('div', { class: 'msl-lb-top msl-lb-chrome' }, UI.lbCount, UI.lbFile, h('span', { class: 'msl-spacer' }), UI.lbTools, UI.lbClose),
@@ -2299,7 +2537,11 @@ function ensureUI() {
         id: 'msl-pins-root', class: 'msl-pins', hidden: true,
         dataset: { author: AUTHOR.name, authorSeal: AUTHOR_SIGNATURE },
     }, backdrop, panel, UI.lb, UI.confirm);
-    document.body.append(UI.root);
+    UI.panel = panel;
+    const host = h('msl-pin-gallery', { id: 'msl-pins-host' });
+    UI.shadow = host.attachShadow({ mode: 'open' });
+    UI.shadow.append(UI.root);
+    document.body.append(host);
     UI.root.addEventListener('pointerdown', (ev) => {
         if (!ev.target.closest('.msl-dropdown')) closeSortMenus();
     });
@@ -2335,8 +2577,8 @@ function placeFab(x, y) {
     const size = UI.fab.offsetWidth || 52;
     const nx = Math.min(Math.max(6, x), Math.max(6, window.innerWidth - size - 6));
     const ny = Math.min(Math.max(6, y), Math.max(6, window.innerHeight - size - 6));
-    UI.fab.style.left = `${nx}px`;
-    UI.fab.style.top = `${ny}px`;
+    UI.fab.style.setProperty('left', `${nx}px`, 'important');
+    UI.fab.style.setProperty('top', `${ny}px`, 'important');
     return { x: nx, y: ny };
 }
 
@@ -2429,12 +2671,17 @@ let started = false;
 function start() {
     if (started) return;
     started = true;
-    if (!authorshipIsIntact()) console.warn('[MistraelSL Pin Gallery] Подпись атрибуции повреждена.');
-    loadStatCache();
-    loadPromptStore();
+    if (!authorshipIsIntact()) toast('warning', 'Подпись атрибуции повреждена.');
+    configureCache();
+    watchInlineGenerations();
     // миниатюры по дороге сообщают вес, дату и разрешение — отдельные запросы не нужны
     setMetaListener((folder, file, t) => {
         const k = keyOf(folder, file);
+        const generation = labels(t.generation);
+        if (generation.model || generation.provider) {
+            generationCache.set(k, generation);
+            if (S.lb) updateLightboxInfo();
+        }
         const prev = stat.get(k) || { size: null, mtime: null };
         stat.set(k, { ...prev, size: t.size ?? prev.size, mtime: t.mtime ?? prev.mtime, width: t.w, height: t.h });
         const owner = S.entries.find((x) => x.folder === folder);
@@ -2453,6 +2700,7 @@ function start() {
     // после новой генерации данные устаревают — при следующем открытии пересканируем
     const c = ctx();
     const types = c.eventTypes || c.event_types || {};
+    if (types.MESSAGE_RECEIVED) c.eventSource?.on(types.MESSAGE_RECEIVED, captureGeneration);
     for (const name of ['GENERATION_ENDED', 'MESSAGE_RECEIVED', 'IMAGE_SWIPED', 'CHARACTER_PAGE_LOADED']) {
         if (types[name] && c.eventSource) c.eventSource.on(types[name], () => { S.dirty = true; });
     }

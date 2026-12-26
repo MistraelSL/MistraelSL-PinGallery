@@ -9,17 +9,20 @@
 
 import { dbGet, dbPut, dbDelete, dbKeys, STORES } from './db.js';
 import { imageSizeFromBytes } from './imgmeta.js';
+import { pngLabels } from './generation.js';
 
 const MAX_SIDE = 520;
 const QUALITY = 0.82;
 const WORKERS = 3;
-const URL_CACHE_LIMIT = 900;
+const URL_CACHE_LIMIT = 240;
+let session = new AbortController();
+const requestOptions = () => ({ signal:session.signal, mode:'same-origin', redirect:'error' });
 
 const urlOf = (folder, file) => `user/images/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`;
 export const thumbKey = (folder, file) => `${folder}/${file}`;
 
 const mem = new Map();      // key -> { url, w, h, size, mtime, etag, epoch }
-const pending = new Map();  // key -> Promise
+const pending = new Map();  // key -> scheduled job
 const queue = [];           // { key, folder, file, resolve }
 const fileMeta = new Map(); // общий HEAD-кэш для галереи и миниатюр
 const metaPending = new Map();
@@ -63,11 +66,12 @@ export function getFileMeta(folder, file) {
     const key = thumbKey(folder, file);
     if (fileMeta.has(key)) return Promise.resolve(fileMeta.get(key));
     if (metaPending.has(key)) return metaPending.get(key);
-    const promise = fetch(urlOf(folder, file), { method: 'HEAD' })
+    const epoch = cacheEpoch;
+    const promise = fetch(urlOf(folder, file), { ...requestOptions(), method: 'HEAD' })
         .then((response) => response.ok ? responseMeta(response) : { size: null, mtime: null, etag: null, missing: response.status === 404 })
         .catch(() => ({ size: null, mtime: null, etag: null, missing: false }))
-        .then((meta) => { fileMeta.set(key, meta); return meta; })
-        .finally(() => metaPending.delete(key));
+        .then((meta) => { if (epoch === cacheEpoch) fileMeta.set(key, meta); return meta; })
+        .finally(() => { if (metaPending.get(key) === promise) metaPending.delete(key); });
     metaPending.set(key, promise);
     return promise;
 }
@@ -76,6 +80,7 @@ export function getFileMeta(folder, file) {
 export function invalidateFileCache() {
     cacheEpoch++;
     fileMeta.clear();
+    metaPending.clear();
 }
 
 /** Совпадение по самому сильному доступному признаку; без заголовков кэш остаётся рабочим. */
@@ -108,13 +113,18 @@ async function makeBlob(bitmap, w, h) {
 }
 
 async function generate(folder, file) {
-    const res = await fetch(urlOf(folder, file), { cache: 'no-cache' });
+    const res = await fetch(urlOf(folder, file), { ...requestOptions(), cache: 'no-cache' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
     const meta = responseMeta(res);
 
     let dims = null;
-    try { dims = imageSizeFromBytes(new Uint8Array(await blob.slice(0, 262144).arrayBuffer())); } catch { /* ниже узнаем по декодированию */ }
+    let generation = {};
+    try {
+        const bytes = new Uint8Array(await blob.slice(0, 262144).arrayBuffer());
+        dims = imageSizeFromBytes(bytes);
+        generation = pngLabels(bytes);
+    } catch { /* ниже узнаем по декодированию */ }
 
     let bitmap;
     if (dims && Math.max(dims.width, dims.height) > MAX_SIDE) {
@@ -130,11 +140,12 @@ async function generate(folder, file) {
     }
     const w = bitmap.width;
     const h = bitmap.height;
-    const out = await makeBlob(bitmap, w, h);
-    bitmap.close?.();
+    let out;
+    try { out = await makeBlob(bitmap, w, h); }
+    finally { bitmap.close?.(); }
     if (!out) throw new Error('не удалось сжать картинку');
     return {
-        blob: out,
+        blob: out, generation,
         w: dims.width,
         h: dims.height,
         size: meta.size ?? blob.size,
@@ -146,15 +157,21 @@ async function generate(folder, file) {
 async function load(folder, file) {
     const key = thumbKey(folder, file);
     const epoch = cacheEpoch;
+    const { signal } = session;
     const cached = await dbGet(STORES.thumbs, key);
-    const meta = await getFileMeta(folder, file);
+    signal.throwIfAborted();
+    // A cold GET already supplies size, date and ETag.
+    const meta = cached ? await getFileMeta(folder, file) : null;
+    signal.throwIfAborted();
+    if (meta?.missing) return null;
     let rec = thumbMatchesFile(cached, meta) ? cached : null;
     if (!rec) {
         rec = await generate(folder, file);
+        signal.throwIfAborted();
         dbPut(STORES.thumbs, key, rec);
     }
     fileMeta.set(key, { size: rec.size, mtime: rec.mtime, etag: rec.etag || null, missing: false });
-    const out = { url: URL.createObjectURL(rec.blob), w: rec.w, h: rec.h, size: rec.size, mtime: rec.mtime, etag: rec.etag || null };
+    const out = { generation:rec.generation, url: URL.createObjectURL(rec.blob), w: rec.w, h: rec.h, size: rec.size, mtime: rec.mtime, etag: rec.etag || null };
     remember(key, out, epoch);
     onMeta(folder, file, out);
     return out;
@@ -163,32 +180,39 @@ async function load(folder, file) {
 function pump() {
     while (active < WORKERS && queue.length) {
         const job = queue.pop(); // последние запрошенные — самые нужные (то, что на экране сейчас)
+        if (job.clients && !job.clients.some(img => img.isConnected && !img.closest('[hidden]'))) {
+            pending.delete(job.key);
+            job.resolve(null);
+            continue;
+        }
         active++;
         load(job.folder, job.file)
             .then(job.resolve, () => job.resolve(null))
             .finally(() => {
                 active--;
-                pending.delete(job.key);
+                if (pending.get(job.key) === job) pending.delete(job.key);
                 pump();
             });
     }
 }
 
 /** Миниатюра картинки: { url, w, h, size, mtime } или null, если не получилось. */
-export function getThumb(folder, file) {
+export function getThumb(folder, file, client) {
     const key = thumbKey(folder, file);
     const hit = mem.get(key);
     if (hit?.epoch === cacheEpoch) return Promise.resolve(hit);
-    if (pending.has(key)) {
-        // уже в очереди — поднимем наверх
-        const i = queue.findIndex((j) => j.key === key);
-        if (i >= 0) queue.push(queue.splice(i, 1)[0]);
-        return pending.get(key);
+    const current = pending.get(key);
+    if (current) {
+        if (client) current.clients?.push(client);
+        else current.clients = null;
+        return current.promise;
     }
-    const p = new Promise((resolve) => queue.push({ key, folder, file, resolve }));
-    pending.set(key, p);
+    const job = { key, folder, file, clients: client ? [client] : null };
+    job.promise = new Promise(resolve => { job.resolve = resolve; });
+    queue.push(job);
+    pending.set(key, job);
     pump();
-    return p;
+    return job.promise;
 }
 
 export function dropThumb(folder, file) {
@@ -217,6 +241,23 @@ export async function pruneThumbs(valid) {
 let observer = null;
 const watched = new WeakMap();
 
+export function releaseThumbs(container) {
+    if (!observer || !container) return;
+    for (const img of container.querySelectorAll('img.is-loading')) {
+        observer.unobserve(img);
+        watched.delete(img);
+    }
+}
+
+export function stopThumbs() {
+    observer?.disconnect();
+    session.abort();
+    session = new AbortController();
+    metaPending.clear();
+    pending.clear();
+    for (const job of queue.splice(0)) job.resolve(null);
+}
+
 function ensureObserver() {
     if (observer || typeof IntersectionObserver === 'undefined') return;
     observer = new IntersectionObserver((entries) => {
@@ -232,7 +273,10 @@ function ensureObserver() {
 export function bindThumb(img, folder, file, onReady) {
     img.classList.add('is-loading');
     const start = async () => {
-        const t = await getThumb(folder, file);
+        const { signal } = session;
+        if (!img.isConnected || img.closest('[hidden]')) return;
+        const t = await getThumb(folder, file, img);
+        if (signal.aborted || !img.isConnected || img.closest('[hidden]')) return;
         if (t) {
             img.src = t.url;
         } else {
@@ -253,6 +297,6 @@ export function bindThumb(img, folder, file, onReady) {
         watched.set(img, start);
         observer.observe(img);
     } else {
-        start();
+        requestAnimationFrame(start);
     }
 }

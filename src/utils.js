@@ -3,6 +3,8 @@
  * поэтому их можно проверять обычными тестами (tests/utils.test.mjs).
  */
 
+import { labels, validPart } from './generation.js';
+
 export const SORTS = Object.freeze([
     { id: 'new', label: 'Сначала новые' },
     { id: 'old', label: 'Сначала старые' },
@@ -115,7 +117,7 @@ export function imageKeyFromSrc(value, base = 'http://localhost/', expectedOrigi
         if (expectedOrigin && url.origin !== expectedOrigin) return null;
         const path = decodeURIComponent(url.pathname).replace(/^\/+/, '');
         const match = path.match(/^user\/images\/([^/]+)\/([^/]+)$/);
-        return match ? `${match[1]}/${match[2]}` : null;
+        return match && validPart(match[1]) && validPart(match[2]) ? `${match[1]}/${match[2]}` : null;
     } catch {
         return null;
     }
@@ -123,13 +125,14 @@ export function imageKeyFromSrc(value, base = 'http://localhost/', expectedOrigi
 
 /** JSON из data-iig-instruction. Никакого HTML и лишних полей не сохраняем. */
 export function parseImageInstruction(raw) {
-    if (typeof raw !== 'string' || !raw.trim()) return null;
+    if (typeof raw !== 'string' || raw.length > 65536 || !raw.trim()) return null;
     try {
         let value = JSON.parse(raw);
         if (typeof value === 'string') value = JSON.parse(value);
         if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-        const text = (v) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+        const text = (v) => typeof v === 'string' ? v.slice(0, 16384) : '';
         return {
+            ...labels(value),
             prompt: text(value.prompt),
             style: text(value.style),
             aspectRatio: text(value.aspect_ratio),

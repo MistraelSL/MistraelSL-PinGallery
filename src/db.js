@@ -1,13 +1,11 @@
 /* MistraelSL Pin Gallery · Copyright (c) 2026 MistraelSL. Проприетарная лицензия: см. LICENSE. */
-/*
- * Маленькая обёртка над IndexedDB: тут лежат миниатюры, найденные промты
- * и последний снимок списка папок. Если IndexedDB недоступна (приватное окно,
- * запрет в браузере), всё продолжает работать — просто без запоминания между запусками.
- */
-
-const DB_NAME = 'msl-pin-gallery';
+// Profile-specific namespace. The old shared database is never opened or imported.
+let dbName;
+export function useCacheScope(id) {
+    if (!dbPromise && /^[a-f0-9]{32}$/.test(id)) dbName = 'msl-pin-gallery-' + id;
+}
 const DB_VERSION = 1;
-export const STORES = Object.freeze({ thumbs: 'thumbs', prompts: 'prompts', meta: 'meta' });
+export const STORES = Object.freeze({ thumbs: 'thumbs', meta: 'meta' });
 
 let dbPromise = null;
 const memory = new Map(); // запасной вариант
@@ -16,8 +14,8 @@ function open() {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve) => {
         try {
-            if (typeof indexedDB === 'undefined') return resolve(null);
-            const req = indexedDB.open(DB_NAME, DB_VERSION);
+            if (!dbName || typeof indexedDB === 'undefined') return resolve(null);
+            const req = indexedDB.open(dbName, DB_VERSION);
             req.onupgradeneeded = () => {
                 const db = req.result;
                 for (const name of Object.values(STORES)) {
@@ -69,7 +67,12 @@ export async function dbGet(store, key) {
 
 export async function dbPut(store, key, value) {
     const db = await open();
-    if (!db) { memStore(store).set(key, value); return; }
+    if (!db) {
+        const cache = memStore(store);
+        if (cache.size >= 300) cache.delete(cache.keys().next().value);
+        cache.set(key, value);
+        return;
+    }
     await run(store, 'readwrite', (os) => { os.put(value, key); });
 }
 
