@@ -554,7 +554,9 @@ function addMessageInstructions(message, target) {
     for (const item of generatedMedia(message)) {
         const key = imageKeyFromSrc(item.url, document.baseURI, location.origin);
         const prompt = item.source === 'generated' && typeof item.title === 'string' ? item.title.slice(0, 16384) : '';
-        mergeInstruction(target, key, { prompt, ...labels(item) });
+        const info = labels(item);
+        mergeInstruction(target, key, { prompt, ...info });
+
     }
     const texts = [message?.mes, message?.extra?.display_text];
     for (const text of new Set(texts.filter((x) => typeof x === 'string'))) {
@@ -576,6 +578,7 @@ S.promptSearch = { running: false, done: 0, total: 0, key: '', controller: null,
 const generationCache = new Map();
 const promptFor = key => ({
     ...generationCache.get(key), ...S.promptStore.get(key), ...S.promptIndex.get(key),
+    observed: Boolean(generationCache.get(key)?.observed && !S.promptStore.get(key)?.model && !S.promptIndex.get(key)?.model),
 });
 
 function mergeInstruction(target, key, data) {
@@ -605,18 +608,24 @@ function captureGeneration(index, origin) {
     if (origin !== 'extension' || !Number.isInteger(index)) return;
     const message = ctx().chat?.[index];
     const media = generatedMedia(message);
-    if (media.length !== 1) return;
-    const item = media[0];
-    const key = imageKeyFromSrc(item.url, document.baseURI, location.origin);
-    if (!key) return;
-    let record = labels(item);
-    if (!record.model && !record.provider && item.source === 'generated' && Number.isInteger(item.generation_type)) {
-        const source = document.querySelector('select#sd_source');
-        const model = document.querySelector('select#sd_model');
-        record = { ...labels({ model:model?.value, provider:source?.value }), observed:true };
+    for (const item of media) {
+        const key = imageKeyFromSrc(item.url, document.baseURI, location.origin);
+        if (!key) continue;
+        const record = labels(item);
+        // Only a new, unambiguous standalone generation may use the live selectors.
+        if (media.length === 1 && item.source === 'generated' && item.generation_type != null && !record.model) {
+            const selected = document.querySelector('select#sd_model');
+            const source = document.querySelector('select#sd_source')?.value;
+            const picked = labels({ model:selected?.value, model_name:selected?.selectedOptions?.[0]?.textContent, provider:source });
+            if (picked.model && (!record.provider || record.provider === picked.provider)) {
+                Object.assign(record,picked,{observed:true});
+            } else if (!record.provider && picked.provider) {
+                Object.assign(record,{provider:picked.provider,observed:true});
+            }
+        }
+        if (record.model || record.provider) saveGeneration(key, record);
     }
-    if (!record.model && !record.provider) return;
-    saveGeneration(key, record);
+
 }
 
 function saveGeneration(key, record) {
@@ -640,18 +649,24 @@ function watchInlineGenerations() {
             if (change.addedNodes.length !== 1) continue;
             const node = change.addedNodes[0];
             if (node.nodeType !== 1) continue;
-            if (node.classList.contains('iig-loading-placeholder')) {
+            const placeholders = node.classList.contains('iig-loading-placeholder')
+                ? [node] : node.querySelectorAll('.iig-loading-placeholder');
+            if (placeholders.length) {
                 const type = document.querySelector('select#iig_api_type')?.value;
                 if (!sourceNames.has(type)) continue;
-                const selector = type === 'naistera' ? 'select#iig_naistera_model' : 'select#iig_model';
-                const record = labels({ model: document.querySelector(selector)?.value, provider:sourceNames.get(type) });
-                pending.set(node, { ...record, observed:true });
-            } else if (node.matches('img.iig-generated-image') && change.removedNodes.length === 1) {
+                const selector = type === 'naistera' ? '#iig_naistera_model' : '#iig_model';
+                const field = document.querySelector('select'+selector+',input[type="text"]'+selector);
+                const record = labels({ model:field?.value, model_name:field?.selectedOptions?.[0]?.textContent,
+                    provider:sourceNames.get(type) });
+                for (const placeholder of placeholders) pending.set(placeholder,{...record,observed:true});
+            } else if (change.removedNodes.length === 1) {
                 const placeholder = change.removedNodes[0];
                 const record = pending.get(placeholder);
                 if (!record) continue;
                 pending.delete(placeholder);
-                const key = imageKeyFromSrc(node.getAttribute('src'), document.baseURI, location.origin);
+                const images = node.matches('img.iig-generated-image') ? [node] : node.querySelectorAll('img.iig-generated-image');
+                if (images.length !== 1) continue;
+                const key = imageKeyFromSrc(images[0].getAttribute('src'), document.baseURI, location.origin);
                 if (key) saveGeneration(key, record);
             }
         }
@@ -1692,7 +1707,7 @@ function syncLightboxStage() {
     if (!UI.lbStage) return;
     UI.lbStage.style.width = '';
     UI.lbStage.style.height = '';
-    if (lbStageFrame) return;
+    if (matchMedia('(max-width:820px), (pointer:coarse) and (max-height:500px)').matches || lbStageFrame) return;
     lbStageFrame = requestAnimationFrame(() => {
         lbStageFrame = 0;
         if (!UI.lbImg || UI.lb.hidden) return;
@@ -1762,6 +1777,14 @@ function updateLightboxInfo() {
     if (UI.lbInfo.hidden) return;
     if (!generationCache.has(key)) loadGeneration(key);
     const data = promptFor(key);
+    // Persist only viewed labels after merging any previous record. Scanning many chats stays read-only.
+    const cached = generationCache.get(key);
+    if (cached && data.model && !data.observed &&
+        (cached.observed || cached.model !== data.model || cached.provider !== data.provider)) {
+        const confirmed = labels(data);
+        generationCache.set(key,confirmed);
+        dbPut(STORES.meta,key,confirmed);
+    }
     UI.infoModel.textContent = data.model || 'Не указана';
     UI.infoProvider.textContent = data.provider || 'Не указан';
     UI.infoOrigin.hidden = !data.observed;
@@ -1859,6 +1882,65 @@ function closeLightbox() {
     UI.lbImg.removeAttribute('src');
     UI.infoPrompt.textContent = '';
     UI.infoStyle.textContent = '';
+}
+
+function bindGallerySwipes(surface) {
+    const grid = surface === UI.body;
+    const active = () => S.open && !S.confirmDone && (grid
+        ? S.view === 'grid' && !S.lb && !S.trashOpen && UI.settings.hidden
+        : !!S.lb);
+    let start = null;
+    const reset = () => { start = null; };
+    const canSwipe = () => grid ? !UI.prevPage.disabled || !UI.nextPage.disabled : S.lb && S.lb.files.length > 1 && !S.confirmDone
+        && UI.lbMenu.hidden && UI.lbInfo.hidden;
+
+    surface.addEventListener('touchstart', ev => {
+        reset();
+        if (ev.touches.length !== 1 || !active()) return;
+        const button = ev.target.closest('button');
+        if (grid) {
+            if (button || !canSwipe()) return;
+        } else if (button) {
+            if (button !== UI.lbPrev && button !== UI.lbNext && button !== UI.lbInfoBtn) return;
+        } else if (!canSwipe() || (ev.target !== UI.lbImg && ev.target !== UI.lbStage)) return;
+        const p = ev.touches[0];
+        start = { id: p.identifier, x: p.clientX, y: p.clientY, view: S.lb, index: grid ? S.page : S.lb.index, button };
+        ev.stopPropagation();
+    }, { passive: true });
+
+    surface.addEventListener('touchmove', ev => {
+        if (!start) return;
+        ev.stopPropagation();
+        const p = ev.touches[0];
+        if (ev.touches.length !== 1 || p.identifier !== start.id) return reset();
+        const dy = Math.abs(p.clientY - start.y);
+        if (start.button && Math.abs(p.clientX - start.x) > 10) return reset();
+        if (dy > 10 && dy > Math.abs(p.clientX - start.x)) reset();
+    }, { passive: true });
+
+    surface.addEventListener('touchcancel', reset, { passive: true });
+    surface.addEventListener('touchend', ev => {
+        if (!start) return;
+        const from = start;
+        reset();
+        ev.stopPropagation();
+        if (ev.touches.length || ev.changedTouches.length !== 1 || !active()
+            || S.lb !== from.view || (grid ? S.page : S.lb.index) !== from.index) return;
+        const p = ev.changedTouches[0];
+        const dx = p.clientX - from.x;
+        if (p.identifier !== from.id) return;
+        if (from.button) {
+            // Chromium can suppress the first synthesized click after a fling.
+            if (!ev.cancelable || Math.abs(dx) > 10 || Math.abs(p.clientY - from.y) > 10) return;
+            ev.preventDefault();
+            from.button.click();
+            return;
+        }
+        if (!canSwipe() || Math.abs(dx) < 36 || Math.abs(dx) < 1.4 * Math.abs(p.clientY - from.y)) return;
+        if (ev.cancelable) ev.preventDefault();
+        if (grid) (dx < 0 ? UI.nextPage : UI.prevPage).click();
+        else stepLightbox(dx < 0 ? 1 : -1);
+    }, { passive: false });
 }
 
 function stepLightbox(dir) {
@@ -2152,20 +2234,24 @@ function renderSettings() {
 /* ============================================================
  * Открытие / закрытие
  * ============================================================ */
+function dismissLayer() {
+    if (closeSortMenus()) return;
+    if (S.confirmDone) S.confirmDone(false);
+    else if (S.lb && !UI.lbMenu.hidden) closeLightboxMenu();
+    else if (S.lb && !UI.lbInfo.hidden) toggleLightboxInfo(false);
+    else if (S.lb) closeLightbox();
+    else if (S.trashOpen) closeTrash(true);
+    else if (!UI.settings.hidden) closeSettings();
+    else if (S.view === 'pin') backToGrid();
+    else closePanel();
+}
+
 function onKeydown(ev) {
     if (!S.open) return;
     if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
-        if (closeSortMenus()) return;
-        if (S.confirmDone) S.confirmDone(false);
-        else if (S.lb && !UI.lbMenu.hidden) closeLightboxMenu();
-        else if (S.lb && !UI.lbInfo.hidden) toggleLightboxInfo(false);
-        else if (S.lb) closeLightbox();
-        else if (S.trashOpen) closeTrash(true);
-        else if (!UI.settings.hidden) closeSettings();
-        else if (S.view === 'pin') backToGrid();
-        else closePanel();
+        dismissLayer();
         return;
     }
     const target = ev.composedPath?.()[0] || ev.target;
@@ -2177,12 +2263,19 @@ function onKeydown(ev) {
     }
 }
 
+function syncViewport() {
+    if (!S.open || !UI.root) return;
+    const view = window.visualViewport;
+    UI.root.style.setProperty('--msl-window-width', (view?.width || innerWidth) + 'px');
+    UI.root.style.setProperty('--msl-window-height', (view?.height || innerHeight) + 'px');
+}
+
 function openPanel() {
     ensureUI();
     if (!UI.stylesReady) {
         UI.pendingOpen = true;
         if (!UI.sheet) {
-            const href = new URL('./style.css?v=0.5.1', import.meta.url).href;
+            const href = new URL('./style.css?v=0.5.7', import.meta.url).href;
             UI.sheet = h('link', {
                 rel: 'stylesheet', href,
                 onload: () => {
@@ -2206,6 +2299,12 @@ function openPanel() {
     loadStatCache();
     S.autoOpenPending = !!settings().autoOpen;
     UI.root.hidden = false;
+    syncViewport();
+    // Top layer escapes transformed/contained ancestors, even inside a themed Tavern.
+    if (!UI.root.open) {
+        if (typeof UI.root.showModal === 'function') UI.root.showModal();
+        else UI.root.setAttribute('open','');
+    }
     applyAppearance();
     document.addEventListener('keydown', onKeydown, true);
     if (S.autoOpenPending && !currentCharacter()) {
@@ -2220,7 +2319,7 @@ function openPanel() {
     schedulePromptIndex();
     if (!S.scanned || S.dirty || Date.now() - S.lastScan > STALE_MS) scan();
     else runStatQueue();
-    if (window.innerWidth > 820 && S.view === 'grid') UI.search.focus({ preventScroll: true });
+    if (window.innerWidth > 820 && !matchMedia('(pointer:coarse)').matches && S.view === 'grid') UI.search.focus({ preventScroll: true });
 }
 
 function closePanel() {
@@ -2249,6 +2348,8 @@ function closePanel() {
     clearTimeout(promptScheduleTimer);
     drainStatQueue();
     UI.root.hidden = true;
+    if (UI.root.open) UI.root.close?.();
+    UI.root.removeAttribute('open');
     document.removeEventListener('keydown', onKeydown, true);
 }
 
@@ -2340,11 +2441,11 @@ function ensureUI() {
 
     UI.prevPage = h('button', {
         class: 'msl-ib msl-round', type: 'button', title: 'Назад',
-        onclick: () => { S.page--; renderGrid(); },
+        onclick: () => { S.page--; renderGrid(); UI.body.scrollTop = 0; },
     }, icon('prev', 16));
     UI.nextPage = h('button', {
         class: 'msl-ib msl-round', type: 'button', title: 'Вперёд',
-        onclick: () => { S.page++; renderGrid(); },
+        onclick: () => { S.page++; renderGrid(); UI.body.scrollTop = 0; },
     }, icon('next', 16));
     UI.pageNum = h('span', { class: 'msl-pagenum' }, '1 / 1');
     UI.pager = h('div', { class: 'msl-pager' }, UI.prevPage, UI.pageNum, UI.nextPage);
@@ -2526,6 +2627,8 @@ function ensureUI() {
         h('div', { class: 'msl-lb-top msl-lb-chrome' }, UI.lbCount, UI.lbFile, h('span', { class: 'msl-spacer' }), UI.lbTools, UI.lbClose),
         UI.lbPrev, UI.lbImg, UI.lbNext);
     UI.lb = h('div', { class: 'msl-lb is-ui-visible', hidden: true }, UI.lbStage, UI.lbBottom, UI.lbInfo);
+    bindGallerySwipes(UI.body);
+    bindGallerySwipes(UI.lb);
     for (const eventName of ['pointermove', 'pointerdown', 'focusin']) UI.lb.addEventListener(eventName, showLightboxChrome);
     UI.lb.addEventListener('click', (ev) => {
         if (!ev.target.closest('.msl-lb-more-wrap') && !UI.lbMenu.hidden) closeLightboxMenu();
@@ -2533,11 +2636,15 @@ function ensureUI() {
     });
 
     const backdrop = h('div', { class: 'msl-backdrop', onclick: () => { if (S.trashOpen) closeTrash(); else if (S.view === 'pin') backToGrid(); else closePanel(); } });
-    UI.root = h('div', {
-        id: 'msl-pins-root', class: 'msl-pins', hidden: true,
+    UI.root = h('dialog', {
+        id: 'msl-pins-root', class: 'msl-pins', hidden: true, autofocus: true, 'aria-label': 'Галерея',
         dataset: { author: AUTHOR.name, authorSeal: AUTHOR_SIGNATURE },
     }, backdrop, panel, UI.lb, UI.confirm);
     UI.panel = panel;
+    UI.root.addEventListener('cancel', (event) => {
+        event.preventDefault();
+        dismissLayer();
+    });
     const host = h('msl-pin-gallery', { id: 'msl-pins-host' });
     UI.shadow = host.attachShadow({ mode: 'open' });
     UI.shadow.append(UI.root);
@@ -2546,8 +2653,10 @@ function ensureUI() {
         if (!ev.target.closest('.msl-dropdown')) closeSortMenus();
     });
 
+    window.visualViewport?.addEventListener('resize', syncViewport);
     let resizeTimer = 0;
     window.addEventListener('resize', () => {
+        syncViewport();
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
             applyAppearance();
@@ -2628,6 +2737,11 @@ function mountFab() {
             if (S.open) closePanel(); else openPanel();
         }
     };
+    // Opening on pointerup changes the hit target before a synthetic mobile click.
+    // Cancel only the compatibility click belonging to this launcher gesture.
+    UI.fab.addEventListener('touchend', (ev) => {
+        if (ev.cancelable && ev.touches.length === 0) ev.preventDefault();
+    }, { passive: false });
     UI.fab.addEventListener('pointerup', finish);
     UI.fab.addEventListener('pointercancel', finish);
     UI.fab.addEventListener('keydown', (ev) => {
@@ -2679,7 +2793,8 @@ function start() {
         const k = keyOf(folder, file);
         const generation = labels(t.generation);
         if (generation.model || generation.provider) {
-            generationCache.set(k, generation);
+            generationCache.set(k, { ...generationCache.get(k), ...generation,
+                observed: !generation.model && generationCache.get(k)?.observed });
             if (S.lb) updateLightboxInfo();
         }
         const prev = stat.get(k) || { size: null, mtime: null };
